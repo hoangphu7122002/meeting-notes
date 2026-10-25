@@ -17,6 +17,9 @@ code reading. Every gain below is an estimate until Phase 0 measures it.
 Settled: **no Go/Rust rewrite** (expected gain 1-5 %, see `native-backend.md` section 1). The levers are which
 engine, which algorithm, and how memory is used.
 
+Section 10 (2026-10-25) adds a second-Mac measuring lab, a measure-first method and a backlog of inference-tuning
+experiments that are not covered by sections 1-9.
+
 ---
 
 ## 0. Primer: how the pipeline spends time, and why
@@ -587,3 +590,163 @@ Keep-warm (Phase 4 "to measure"), `pipeline_bench.py run <12 min> --jobs 2 --set
   keep-warm gain itself is <= 3 s here; WER/DER identical. Under "warn" `auto` releases like `false` by design, so
   its real gain needs "normal" pressure, which this Mac did not reach. Single runs: differences are within noise.
 
+
+---
+
+## 10. Second-Mac lab and inference-tuning backlog (added 2026-10-25)
+
+**Why this section:** sections 1-9 are the product plan. Section 10 adds (a) a second Mac used as a clean measuring
+bench, (b) a measure-first method for every experiment, and (c) a backlog of experiments **not yet in this plan**,
+each mapped to an existing task so nothing is duplicated. Goals stay as decided: learning-first, deliverable = a
+winning, shipped configuration, ~10+ weeks at a few hours per week, no training or finetuning.
+
+Labels as above, plus **[idea]** (proposed here, no evidence yet) and **[?]** (unverified on macOS).
+
+### 10.1 Lab machine and why it matters
+
+| | Dev Mac (this plan so far) | Lab Mac |
+|---|---|---|
+| Chip | M1 Pro, 10 CPU (8P+2E), 16 GPU cores, ~200 GB/s | base M5, 10 CPU (4 super + 6 efficiency), 10 GPU cores with Neural Accelerators, ~153 GB/s |
+| RAM | 16 GB, pressure "warn", 16-20 GB swap | 16 GB |
+| Access | local | SSH, key-only, restricted key, agents have no sudo; a copy of the repo lives outside this checkout |
+
+- Section 9 never reached a "normal" pressure run on the dev Mac, so **task 0.5 (clean vs warn baseline) is still
+  open**. A lab Mac without a daily workload can produce the clean baseline, and the dev Mac keeps producing the
+  realistic "typical" one.
+- Base M5 has **lower memory bandwidth than M1 Pro**, so decode (bandwidth-bound) may not be faster there; prefill
+  (compute-bound) may be. Compare chips per stage, never assume "newer = faster".
+- First lab data point [local, M5]: `summary_bench` with `qwen3:4b`: tasks 9/13, decisions 2/4, questions 4/4,
+  5.0-33.7 s per case. No dev-Mac number exists to compare with yet.
+- The target release hardware also includes fanless MacBook Air and 8 GB models, which we cannot test. Mark
+  those tiers **unverified**; simulate memory with a RAM ballast on the lab Mac only (10.5, M9).
+
+### 10.2 Method (applies to every experiment below)
+
+1. **One question, one number.** Primary metric N1 = post-Stop wall time of a 1 h meeting on a 16 GB Mac
+   (targets: section 1). Secondary: N2 time to first visible transcript after Stop, N3 peak RSS + swap + pressure,
+   N4 energy and thermal state (macmon, `pmset -g therm`).
+2. **Measure the untouched baseline first.** A rewrite or new runtime must first match the old one before it can
+   replace it (same inputs, same flags).
+3. **Ask what the hardware waits on before asking how to speed it up.** Per stage: host time vs GPU busy time,
+   time blocked on swap, number of sync points. Unified memory means "GPU waiting" can be "waiting for RAM".
+4. **Every cause needs countable evidence** (kernel/dispatch count, sync count, page-outs, tokens spent), not "probably".
+5. **One change at a time, behind an off switch**, then an ablation table. New switches for experiments stay
+   **bench-only** (env or `pipeline_bench.py --set`), not public `config.toml` keys (AGENTS rule 6; decision 7).
+6. **Quality gate before speed claims:** identical text/JSON at temperature 0 where the change should not alter
+   output; otherwise WER / DER / KLD within the thresholds of section 1. Also compare "alone vs under load"
+   (ballast, heat) against a reference pass. Log wrong turns too.
+
+Provenance of the method: the public write-ups of two serving projects, `vieneu-tts-lite` and
+`zipformer-asr-lite` (github.com/dotieuthien), which use exactly this loop (baseline, profile, evidence, one change,
+quality gate, ablation). They target NVIDIA servers with many users; take the method, not the numbers.
+
+### 10.3 What is already covered (do not redo)
+
+| Idea | Already in this plan |
+|---|---|
+| Harness, per-stage time, peak RSS, swap, pressure, run labels | 0.1, 0.4 (`pipeline/bench/pipeline_bench.py`) |
+| Clean vs warn baseline | 0.5, open |
+| Transcribe while the meeting is running; reuse partials at Stop | Phase 5 live A (`live_transcribe`, `live_reuse`), default off; T2 pending |
+| Skip redundant mic diarization; one encoder pass per block | 1.1, 1.2 (built, measured) |
+| Faster diarizer on the Neural Engine | 3.4 FluidAudio (default) |
+| Unload under pressure, adaptive keep-warm | 2.2, Phase 4 |
+| KV-cache size at `num_ctx` 12288 vs chunking; smaller summary models | 2.4, 2.5 (open) |
+| Hallucination guard | `domain/hallucination.py` (W2) |
+
+### 10.4 Experiment backlog (new)
+
+Priority: **A** first (cheap, no behaviour change), **B** likely wins, **C** structural, **D** learning.
+
+#### Measurement additions (A)
+
+| ID | Experiment | How on macOS | Pass / output |
+|---|---|---|---|
+| X1 | GIL / Python-overhead probe: a thread sleeps 2 ms repeatedly, records lateness | thread in the bench process | Python overhead per stage; decides whether any rewrite is even worth discussing (R1) |
+| X2 | Host time vs GPU time per region, with a verdict (waits on GPU / CPU-bound / GPU-bound) | `perf_counter` + `mx.eval` at stage edges, GPU busy from macmon | each stage labelled |
+| X3 | Latency decomposition `t = a + b * audio_seconds` per stage | 5+ audio lengths, regression | `a` = load/compile cost, `b` = real throughput |
+| X4 | Run gating: wait for GPU idle, normal pressure, nominal thermal; record thermal and power source per run | extend 0.4 with macmon, `pmset -g therm` | every row carries its conditions |
+| X5 | Reference pass: each block decoded alone at idle with fp16 as the reference; later runs diffed against it | `asr_bench.py` | text identical or WER delta reported |
+| X6 | Worker health snapshot (RSS, `mx.get_active/peak/cache_memory`, queue depth) and a stall watchdog that dumps all thread stacks | `faulthandler.dump_traceback_later`, extra `worker` event | a hang leaves a log |
+| X7 | Sweep summary prompt length 1k to 12k tokens with the synthetic length distribution | Ollama `prompt_eval_duration` / `eval_duration`; try guidellm or llama-benchy before writing anything [?] | prefill speed vs context curve |
+| X8 | Sleep guard so a long run is never cut by system sleep | `caffeinate -dims` | no aborted runs |
+
+#### Transcribe (B)
+
+| ID | Experiment | How on macOS | Pass |
+|---|---|---|---|
+| X9 | Cap decode tokens by block duration so a missed end-of-text cannot babble | `max_tokens ~ k * seconds` in the transcriber | less wasted time, WER unchanged; complements the phrase filter |
+| X10 | VAD `min_silence` sweep (200-800 ms) | settings sweep | WER at block boundaries, number of blocks, total time |
+| X11 | Overlapped windows, keep the middle of each, vs today's VAD blocks | live/offline chunker | WER at seams not worse |
+| X12 | Batch several blocks per decode call (1/2/4/8) | `mlx_whisper` or a batched variant [?] | total time down, peak RSS inside budget, text unchanged |
+| X13 | `mx.compile` on the decoder step | eager vs compiled | tok/s up, text identical [?] |
+| X14 | Audit sync points per token (`.item()`, `np.array`, `mx.eval`), try `mx.async_eval` | code audit + counts | fewer syncs, same text |
+| X15 | Bucket input lengths to avoid recompiling kernels | pad to fixed sizes | second call not slower than first |
+| X16 | Encoder on the Neural Engine (Core ML, as WhisperKit already does for live captions) and decoder on GPU, overlapped across blocks | WhisperKit helper that exists in the app | total time, quality; whisper.cpp stays out of scope (section 6) [?] |
+
+#### Summarize (B/C)
+
+| ID | Experiment | How on macOS | Pass |
+|---|---|---|---|
+| X17 | KV memory math: `2 * layers * kv_heads * head_dim * 2 bytes` per token, from the model's real config | read config, compare with measured RSS at `num_ctx` 4096/8192/12288 | formula matches measurement (qwen3:4b: check the config, do not trust memory) |
+| X18 | KV cache quantization (q8_0) | Ollama / llama.cpp setting [?] | RAM down, checklist (9/13, 2/4, 4/4) not worse |
+| X19 | Identical prefix (system prompt + schema) across chunks so the server can reuse its prompt cache | measure `prompt_eval_count` on chunk 2+ [?] | later chunks prefill less |
+| X20 | Cost of JSON-schema constrained decoding and rate of invalid JSON / retries | with and without `format` | tok/s, retries |
+| X21 | Thinking tokens spent by qwen3 and the effect of disabling them | count tokens | fewer tokens, quality unchanged |
+| X22 | Chunk at speaker-turn or topic boundaries instead of 9000 characters; summarize leaves then roll up | `summarize_meeting.py` experiment | checklist not worse, time not worse |
+| X23 | Start summarizing the first chunks while later transcription runs | bench only | only kept if GPU contention does not erase the gain |
+| X24 | Speculative decoding with a small draft model | llama.cpp [?] | gain depends on content; may be negative on Apple Silicon |
+| X25 | Runtime comparison: Ollama vs llama.cpp vs MLX-LM | `llama-bench`, `mlx_lm` | **lab comparison only**: AGENTS rule 2 requires Ollama for summaries and section 6 rejects MLX-LM inside the worker; adopting anything else needs an explicit rule change |
+| X26 | Quantization Pareto: Q4_K_M / imatrix, MLX 4/8-bit, AWQ/DWQ if the installed mlx-lm has them [?] | `llama-perplexity --kl-divergence` vs bf16 | one chart: quality vs speed vs RAM |
+
+#### Orchestration and memory (C)
+
+| ID | Experiment | How on macOS | Pass |
+|---|---|---|---|
+| X27 | Reservation-based admission: before loading a stage, reserve `weights + KV + activations`; defer if it does not fit | extend the existing memory gate | no unexpected swap on the 60 min fixture |
+| X28 | Queue by audio seconds waiting (not job count); a short job is not blocked behind a long one | `JobQueue` experiment | short job latency with a long job ahead |
+| X29 | Warm-up with the worst case at start (longest block, largest summary chunk) | bench | the real RAM ceiling is known before serving |
+| X30 | Release cache above a threshold of real memory use | `mx.clear_cache`, `mx.set_cache_limit`; extends 2.3 | retained RAM close to needed RAM, speed unchanged |
+| X31 | Cold vs warm model load (page cache) for whisper and the LLM | cold needs a way to evict file cache without sudo [?] | decides keep-alive and stage order with numbers |
+| X32 | 8 GB simulation with a RAM ballast; reduced-mode behaviour | ballast script or `memory_pressure` options [?]; lab Mac only | reduced mode completes, output unchanged vs reference |
+| X33 | Worker thread QoS / priority (avoid efficiency cores) | `taskpolicy`, `Process.qualityOfService` [?] | wall time, no UI impact |
+| X34 | Overlap stages that use different units (diarize on ANE during transcribe on GPU) and measure contention | bench only | total time down without more swap |
+
+#### Learning track (D)
+
+| ID | Experiment | Why |
+|---|---|---|
+| L1 | Bandwidth roofline: measured tok/s divided by (bandwidth / model bytes) for both Macs | one number for "how far from the physical limit" |
+| L2 | A tiny decode loop in C with Accelerate | see where Python/MLX overhead sits |
+| L3 | Own whisper decode loop in MLX, compared with `mlx-whisper` | if equal, speed comes from design, not our code |
+| L4 | One small kernel with `mx.fast.metal_kernel` [?] | understand Metal directly |
+| L5 | Two-Mac model split (exo-style) | learning only; the shipped app cannot depend on a second Mac. Do not run any tool that raises `iogpu.wired_limit_mb` on a 16 GB machine |
+| L6 | Power matrix: AC / battery / Low Power Mode | defaults for Air and battery users |
+
+### 10.5 Suggested order (fits the W-plan in section 4)
+
+| When | Work | Exit check |
+|---|---|---|
+| W1 | 0.5 baseline on lab Mac (clean) and dev Mac (typical); X1, X2, X3, X4 | stage table with host/GPU split and `a + b*s` |
+| W2 | X17, X7, X29, X31, L1 | RAM and bandwidth explained with numbers |
+| W3 | X9, X10, X11, X5 | transcribe seams and runaway decodes |
+| W4 | X20, X21, X18, X19 | hidden costs of the summary stage |
+| W5 | X12, X13, X14, X15 | decode efficiency, one change at a time |
+| W6 | X27, X28, X32, X33 | 8 GB reduced mode and admission control |
+| W7 | X26, X25 (lab only), X16 | quantization Pareto, runtime and ANE comparison |
+| W8+ | X22, X23, X34, learning track, final Pareto of quality / speed / RAM | go/no-go on what ships |
+
+Order will change with the W1 numbers: if a stage turns out to be swap-bound, memory items move first.
+
+### 10.6 Not doing
+
+W4A4 or hand-written CUDA-style kernels, self-quantizing models, forking whisper.cpp, any cloud service, and any
+experiment that needs the lab Mac for the shipped app. Consistent with section 6.
+
+### 10.7 Open questions and decisions
+
+- Unknown: whether guidellm works against Ollama's OpenAI-compatible endpoint (X7); how to build a RAM ballast
+  reliably without sudo (X32); how to evict file cache without sudo (X31); whether `mx.compile` helps the decode
+  step (X13); whether the installed mlx-lm offers AWQ/DWQ (X26); the real qwen3:4b config for X17.
+- Decisions for the user: (1) which real meetings go into the fixture set (decision 12, unchanged); (2) whether
+  X25 may ever lead to a change of AGENTS rule 2 (default: no); (3) approve any new public config key that comes out
+  of a winning experiment (decision 7).
