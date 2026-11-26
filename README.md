@@ -2,9 +2,6 @@
 
 **Record a meeting on your Mac and get notes with a summary, decisions, action items and a speaker-labelled transcript, all without anything leaving the machine.**
 
-[![ci](https://github.com/hoangphu7122002/meeting-notes/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/hoangphu7122002/meeting-notes/actions/workflows/ci.yml)
-[![Last commit](https://img.shields.io/github/last-commit/hoangphu7122002/meeting-notes)](https://github.com/hoangphu7122002/meeting-notes/commits/master)
-
 <p align="center">
   <img src="docs/screenshots/window-idle-en-light.png" alt="Main window, idle" width="320">
   &nbsp;
@@ -48,18 +45,9 @@ Then open `~/Applications/MeetingNotes.app`, click **Start recording**, allow **
 
 ## How it works
 
-```mermaid
-flowchart TD
-    A["⌃⌥⌘R or the pill<br/>'Start recording'"] --> B["App records mic.m4a<br/>and system.m4a"]
-    B --> C["Stop: pipeline runs<br/>after the recording"]
-    C --> D["prepare"]
-    D --> E["diarize<br/>FluidAudio, else pyannote,<br/>else clustering"]
-    E --> F["transcribe<br/>mlx-whisper"]
-    F --> G["summarize<br/>local Ollama"]
-    G --> H["render + finalize"]
-    H --> I["~/MeetingNotes/2026-... Weekly sync/<br/>notes.md"]
-    G -.->|"Ollama down"| J["notes.md without summary;<br/>rerun process --from summarize"]
-```
+<p align="center"><img src="docs/assets/how-it-works.png" alt="Meeting Notes: the app records mic and system audio, then the local pipeline diarizes, transcribes, summarizes and writes notes.md." width="100%"></p>
+
+<sub>drawn by docs/assets/make_figures.py (needs Google Chrome)</sub>
 
 Notes land in `~/MeetingNotes/<YYYY-MM-DD HHmm> <title>/`: `notes.md` (summary, decisions, action items, transcript), `transcript.json`, `mic.m4a` / `system.m4a` / `mixed.m4a`, `meeting.json`, `status.json`, `pipeline.log`. Audio is kept on errors.
 
